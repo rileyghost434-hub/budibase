@@ -1,0 +1,13 @@
+{
+  "extends": "./tsconfig.build.json",
+  "compilerOptions": {
+    "resolvePackageJsonExports": false,
+    "types": ["node", "jest"]
+  },
+  "ts-node": {
+    "require": ["tsconfig-paths/register"],
+    "swc": true
+  },
+  "include": ["src/**/*", "specs", "__mocks__"],
+  "exclude": ["node_modules", "dist"]
+}

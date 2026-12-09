@@ -1,0 +1,35 @@
+import Router from "@koa/router"
+import Joi from "joi"
+import { auth } from "@budibase/backend-core"
+import * as controllers from "../controllers/environmentVariables"
+
+const router: Router = new Router()
+
+function buildEnvVarUpdateValidator() {
+  return auth.joiValidator.body(
+    Joi.object({
+      name: Joi.string().optional(),
+      production: Joi.string().required(),
+      development: Joi.string().required(),
+    })
+  )
+}
+
+router
+  .get("/api/env/variables/status", auth.builderOrAdmin, controllers.status)
+  .get("/api/env/variables", auth.builderOrAdmin, controllers.fetch)
+  .post(
+    "/api/env/variables",
+    auth.adminOnly,
+    buildEnvVarUpdateValidator(),
+    controllers.create
+  )
+  .patch(
+    "/api/env/variables/:varName",
+    auth.adminOnly,
+    buildEnvVarUpdateValidator(),
+    controllers.update
+  )
+  .delete("/api/env/variables/:varName", auth.adminOnly, controllers.destroy)
+
+export default router

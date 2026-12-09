@@ -1,0 +1,42 @@
+{
+  "name": "@budibase/shared-core",
+  "version": "0.0.0",
+  "description": "Shared data utils",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "sideEffects": false,
+  "author": "Budibase",
+  "license": "GPL-3.0",
+  "scripts": {
+    "prebuild": "rimraf dist/",
+    "build": "node ../../scripts/build.js && yarn build:types",
+    "build:dev": "yarn prebuild && tsc --build --watch --preserveWatchOutput",
+    "build:types": " tsc -p tsconfig.build.json --emitDeclarationOnly --paths null",
+    "check:types": "tsc -p tsconfig.json --noEmit --incremental --paths null",
+    "test": "jest",
+    "test:watch": "yarn test --watchAll"
+  },
+  "dependencies": {
+    "@budibase/types": "*",
+    "cron-validate": "1.4.5",
+    "sanitize-html": "2.17.5"
+  },
+  "devDependencies": {
+    "@types/sanitize-html": "^2.13.0",
+    "rimraf": "3.0.2"
+  },
+  "nx": {
+    "targets": {
+      "build": {
+        "dependsOn": [
+          {
+            "projects": [
+              "@budibase/types"
+            ],
+            "target": "build"
+          }
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,533 @@
+import { context, isHTTPError } from "@budibase/backend-core"
+import { ChatCommands } from "@budibase/shared-core"
+import type { SlackEvent } from "@chat-adapter/slack"
+import { createSlackAdapter } from "@chat-adapter/slack"
+import {
+  AgentChannelProvider,
+  type ChatConversation,
+  type ChatConversationChannel,
+  type Ctx,
+  type EscalationRespondResult,
+  type SlackConversationScope,
+  type WebhookChatCompleteResult,
+} from "@budibase/types"
+import {
+  Chat,
+  type ActionEvent,
+  type Message,
+  type SlashCommandEvent,
+  type Thread,
+} from "chat"
+import sdk from "../../../sdk"
+import type { IncomingConversationAttachment } from "../../../sdk/workspace/ai/chatConversations"
+import { escalationProcessor } from "../../../escalation/processor"
+import {
+  buildLinkPrompt,
+  escalationReplyText,
+  handleChatMessage,
+  NO_ASSISTANT_RESPONSE_MESSAGE,
+  unlinkedResponsePrompt,
+} from "./chatHandler"
+import { createChatLogger } from "./chatLogger"
+import { getSlackState } from "./chatState"
+import { postLinkPromptPrivately, PrivatePostTarget } from "./linkPrompt"
+import { runChatWebhook } from "./runChatWebhook"
+import {
+  pickLatestConversation,
+  resolveEscalationWorkspaceId,
+  toAbsoluteUrl,
+} from "./utils"
+
+const SLACK_FALLBACK_ERROR_MESSAGE =
+  "Sorry, something went wrong while processing your request."
+
+const escapeMarkdownLinkLabel = (value: string) =>
+  value.replace(/[\\[\]]/g, "\\$&")
+
+export const formatSlackAssistantReply = async ({
+  agentId,
+  result,
+  isDirectMessage,
+}: {
+  agentId: string
+  result: WebhookChatCompleteResult
+  isDirectMessage?: boolean
+}) => {
+  const assistantText =
+    (result.assistantText || "").trim() || NO_ASSISTANT_RESPONSE_MESSAGE
+  if (result.allowKnowledgeSourceDownload === false || !isDirectMessage) {
+    return assistantText
+  }
+
+  const sources = result.ragSources || []
+  const sourceLinks: string[] = []
+  for (const source of sources) {
+    if (!source.fileId) {
+      continue
+    }
+
+    try {
+      const signedUrl = await sdk.ai.rag.getFileUrlForAgent(
+        agentId,
+        source.fileId
+      )
+      const absoluteUrl = await toAbsoluteUrl(signedUrl)
+      const label = escapeMarkdownLinkLabel(
+        source.filename?.trim() || "Knowledge source"
+      )
+      sourceLinks.push(`- [${label}](${absoluteUrl})`)
+    } catch (error) {
+      console.error("Failed to generate Slack RAG source link", error)
+    }
+  }
+
+  if (!sourceLinks.length) {
+    return assistantText
+  }
+
+  return `${assistantText}\n\nSources:\n${sourceLinks.join("\n")}`
+}
+
+export const isSlackDirectMessage = (event?: SlackEvent) =>
+  event?.channel_type === "im" || !!event?.channel?.startsWith("D")
+
+export const extractSlackMessageContent = (text?: string) =>
+  (text || "")
+    .replace(/<@[A-Z0-9]+(?:\|[^>]+)?>/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+
+export const matchesSlackConversationScope = ({
+  chat,
+  scope,
+}: {
+  chat: ChatConversation
+  scope: SlackConversationScope
+}) => {
+  const ch = chat.channel
+  return !!(
+    chat.agentId === scope.agentId &&
+    ch?.provider === AgentChannelProvider.SLACK &&
+    ch?.channelId === scope.channelId &&
+    (ch?.threadId || undefined) === scope.threadId &&
+    ch?.externalUserId === scope.externalUserId
+  )
+}
+
+export const pickSlackConversation = ({
+  chats,
+  scope,
+  idleTimeoutMs,
+  nowMs = Date.now(),
+}: {
+  chats: ChatConversation[]
+  scope: SlackConversationScope
+  idleTimeoutMs: number
+  nowMs?: number
+}) =>
+  pickLatestConversation({
+    chats,
+    scope,
+    idleTimeoutMs,
+    matchesConversationScope: matchesSlackConversationScope,
+    nowMs,
+  })
+
+type SlackReplyTarget = PrivatePostTarget & Pick<Thread, "post">
+
+type SlackCommand =
+  | typeof ChatCommands.ASK
+  | typeof ChatCommands.LINK
+  | typeof ChatCommands.NEW
+  | typeof ChatCommands.UNLINK
+
+type SlackInput = {
+  target: SlackReplyTarget
+  privateTarget: SlackReplyTarget
+  author: Message["author"]
+  command: SlackCommand
+  content: string
+  attachments?: IncomingConversationAttachment[]
+  channelId: string
+  externalUserId: string
+  isDirectMessage: boolean
+  teamId?: string
+  threadId?: string
+}
+
+const createSlackInputHandler = ({
+  workspaceId,
+  agentId,
+  channelEnabled,
+  idleTimeoutMinutes,
+  requireUserLink,
+  allowConversationAttachments,
+}: {
+  workspaceId: string
+  agentId: string
+  channelEnabled: boolean
+  idleTimeoutMinutes?: number
+  requireUserLink?: boolean
+  allowConversationAttachments: boolean
+}) => {
+  return async ({
+    target,
+    privateTarget,
+    author,
+    command,
+    content,
+    attachments,
+    channelId,
+    externalUserId,
+    isDirectMessage,
+    teamId,
+    threadId,
+  }: SlackInput) => {
+    const displayName = author.fullName || author.userName || externalUserId
+
+    const channel: ChatConversationChannel = {
+      provider: AgentChannelProvider.SLACK,
+      channelId,
+      threadId,
+      conversationType: isDirectMessage ? "im" : "channel",
+      teamId,
+      externalUserId,
+      externalUserName: displayName,
+    }
+
+    const scope: SlackConversationScope = {
+      agentId,
+      channelId,
+      threadId,
+      externalUserId,
+    }
+
+    try {
+      await handleChatMessage({
+        reply: async text => {
+          await target.post({ markdown: text })
+        },
+        replyLinkPrompt: async prompt => {
+          const delivery = await postLinkPromptPrivately({
+            target: privateTarget,
+            user: author,
+            text: prompt.text,
+            linkUrl: prompt.linkUrl,
+          })
+          if (delivery.usedDirectMessageFallback) {
+            await target.post("I sent you a DM with your Budibase link.")
+            return
+          }
+          if (!delivery.delivered) {
+            await target.post(
+              "I couldn't send a private Budibase link. Please try again in a direct message."
+            )
+          }
+        },
+        formatAssistantReply: async result =>
+          await formatSlackAssistantReply({
+            agentId,
+            result,
+            isDirectMessage,
+          }),
+        workspaceId,
+        agentId,
+        provider: AgentChannelProvider.SLACK,
+        channelEnabled,
+        command,
+        content,
+        attachments,
+        allowConversationAttachments,
+        user: { externalUserId, displayName },
+        channel,
+        scope,
+        idleTimeoutMinutes,
+        requireUserLink,
+      })
+    } catch (error) {
+      console.error("Slack webhook processing failed", error)
+      const msg = isHTTPError(error)
+        ? error.message
+        : SLACK_FALLBACK_ERROR_MESSAGE
+      await target.post(msg)
+    }
+  }
+}
+
+const createSlackMessageHandler = (
+  handleSlackInput: ReturnType<typeof createSlackInputHandler>
+) => {
+  return async (thread: Thread, message: Message) => {
+    const raw = message.raw as SlackEvent | undefined
+    const content = extractSlackMessageContent(raw?.text || message.text)
+    const attachments: IncomingConversationAttachment[] = (
+      message.attachments || []
+    ).map((attachment, index) => ({
+      providerFileId: raw?.files?.[index]?.id || "",
+      filename: attachment.name || "slack-file",
+      mimetype: attachment.mimeType || "",
+      size: attachment.size,
+    }))
+    if (!content && !attachments.length) {
+      await thread.post("Send a message to continue.")
+      return
+    }
+    if (!message.author.userId) {
+      await thread.post("Missing Slack message metadata.")
+      return
+    }
+
+    await handleSlackInput({
+      target: thread as SlackReplyTarget,
+      privateTarget: thread.channel as SlackReplyTarget,
+      author: message.author,
+      command: ChatCommands.ASK,
+      content,
+      attachments,
+      channelId: thread.channelId,
+      threadId: thread.id || undefined,
+      externalUserId: message.author.userId,
+      isDirectMessage: isSlackDirectMessage(raw),
+      teamId: raw?.team_id || raw?.team,
+    })
+  }
+}
+
+const postEscalationReply = async (event: ActionEvent, text: string) => {
+  if (!event.thread) {
+    return
+  }
+  try {
+    await event.thread.post(text)
+  } catch (error) {
+    console.warn("Escalation action: failed to post reply", {
+      actionId: event.actionId,
+      message: error instanceof Error ? error.message : String(error),
+    })
+  }
+}
+
+export async function slackWebhook(
+  ctx: Ctx<unknown, unknown, { instance: string; agentId: string }>
+) {
+  await runChatWebhook({
+    ctx,
+    providerName: "Slack",
+    createWebhookHandler: async ({ workspaceId, agentId }) => {
+      const {
+        integration,
+        idleTimeoutMinutes,
+        channelEnabled,
+        requireUserLink,
+        allowConversationAttachments,
+      } = await context.doInWorkspaceContext(workspaceId, async () => {
+        const agent = await sdk.ai.agents.getOrThrow(agentId)
+        return {
+          integration: sdk.ai.deployments.slack.validateSlackIntegration(agent),
+          idleTimeoutMinutes: agent.slackIntegration?.idleTimeoutMinutes,
+          requireUserLink: agent.slackIntegration?.requireUserLink,
+          allowConversationAttachments:
+            agent.allowConversationAttachments !== false,
+          channelEnabled:
+            !!agent.slackIntegration?.messagingEndpointUrl?.trim(),
+        }
+      })
+
+      const state = await getSlackState()
+      if (!state) {
+        throw new Error("Slack state adapter is required")
+      }
+
+      const logger = createChatLogger()
+      const chat = new Chat({
+        userName: "Budibase",
+        adapters: {
+          slack: createSlackAdapter({
+            botToken: integration.botToken,
+            signingSecret: integration.signingSecret,
+            logger: logger.child("slack"),
+          }),
+        },
+        state,
+        logger,
+      })
+
+      const handleSlackInput = createSlackInputHandler({
+        workspaceId,
+        agentId,
+        channelEnabled,
+        idleTimeoutMinutes,
+        requireUserLink,
+        allowConversationAttachments,
+      })
+      const handler = createSlackMessageHandler(handleSlackInput)
+
+      const handleSlackSlashCommand =
+        (command: typeof ChatCommands.LINK | typeof ChatCommands.UNLINK) =>
+        async (event: SlashCommandEvent) => {
+          const raw = event.raw as Record<string, string | undefined>
+          const channelId = raw.channel_id
+          if (!channelId || !event.user.userId) {
+            await event.channel.post("Missing Slack command metadata.")
+            return
+          }
+          await handleSlackInput({
+            target: event.channel as SlackReplyTarget,
+            privateTarget: event.channel as SlackReplyTarget,
+            author: event.user,
+            command,
+            content: event.text,
+            channelId,
+            externalUserId: event.user.userId,
+            isDirectMessage: isSlackDirectMessage({
+              type: "message",
+              channel: raw.channel_id,
+            }),
+            teamId: raw.team_id,
+          })
+        }
+
+      chat.onSlashCommand(
+        `/${ChatCommands.LINK}`,
+        handleSlackSlashCommand(ChatCommands.LINK)
+      )
+      chat.onSlashCommand(
+        `/${ChatCommands.UNLINK}`,
+        handleSlackSlashCommand(ChatCommands.UNLINK)
+      )
+      chat.onSlashCommand(
+        `/${ChatCommands.NEW}`,
+        async (event: SlashCommandEvent) => {
+          const raw = event.raw as Record<string, string | undefined>
+          if (!raw.channel_id || !event.user.userId) {
+            await event.channel.post("Missing Slack command metadata.")
+            return
+          }
+          const channelId = event.channel.id
+          const isDirectMessage = isSlackDirectMessage({
+            type: "message",
+            channel: raw.channel_id,
+          })
+          await handleSlackInput({
+            target: event.channel as SlackReplyTarget,
+            privateTarget: event.channel as SlackReplyTarget,
+            author: event.user,
+            command: ChatCommands.NEW,
+            content: event.text,
+            channelId,
+            threadId: isDirectMessage ? `${channelId}:` : undefined,
+            externalUserId: event.user.userId,
+            isDirectMessage,
+            teamId: raw.team_id,
+          })
+        }
+      )
+      // TODO: Make these a strict set
+      chat.onAction(async (event: ActionEvent) => {
+        if (!event.actionId.startsWith("esc_")) {
+          return
+        }
+
+        let parsed: {
+          escalationId: string
+          notificationDocId: string
+        }
+        try {
+          parsed = JSON.parse(event.value ?? "")
+        } catch {
+          console.error("Escalation action: invalid button value", event.value)
+          return
+        }
+        // The appId in the button value is untrusted; resolve which environment
+        // of the verified webhook route's app actually holds the notification.
+        const { escalationId, notificationDocId } = parsed
+
+        const slackResponse = {
+          actionId: event.actionId,
+          user: event.user,
+          messageId: event.messageId,
+          threadId: event.threadId,
+          channel: (event.raw as any)?.channel,
+        }
+
+        let result: EscalationRespondResult
+        try {
+          const appId = await resolveEscalationWorkspaceId(
+            workspaceId,
+            notificationDocId
+          )
+          if (!appId) {
+            console.warn("Escalation action: notification not found", {
+              workspaceId,
+              notificationDocId,
+            })
+            return
+          }
+
+          result = await context.doInContext(appId, async () => {
+            const raw = event.raw as
+              | { team?: { id?: string }; user?: { team_id?: string } }
+              | undefined
+            const teamId = raw?.team?.id ?? raw?.user?.team_id
+            const link = await sdk.ai.chatIdentityLinks.getChatIdentityLink({
+              provider: AgentChannelProvider.SLACK,
+              externalUserId: event.user.userId,
+              teamId,
+            })
+            const respondResult = await sdk.escalations.respond(
+              escalationId,
+              notificationDocId,
+              { ...slackResponse, userId: link?.globalUserId },
+              (id, response) => escalationProcessor.resolve(id, response)
+            )
+            if (respondResult.status === "unlinked" && event.thread) {
+              const prompt = await buildLinkPrompt({
+                workspaceId,
+                provider: AgentChannelProvider.SLACK,
+                user: {
+                  externalUserId: event.user.userId,
+                  displayName: event.user.userName,
+                },
+                channel: { teamId },
+                linkedAlready: false,
+                prefix: unlinkedResponsePrompt(AgentChannelProvider.SLACK),
+              })
+              const delivery = await postLinkPromptPrivately({
+                target: event.thread.channel as PrivatePostTarget,
+                user: event.user,
+                text: prompt.text,
+                linkUrl: prompt.linkUrl,
+              })
+              if (!delivery.delivered) {
+                await postEscalationReply(
+                  event,
+                  "I couldn't send you a private Budibase link. Please message me directly to link your account."
+                )
+              }
+            }
+            return respondResult
+          })
+        } catch (error) {
+          console.error("Escalation action: failed to record response", {
+            escalationId,
+            notificationDocId,
+            workspaceId,
+            message: error instanceof Error ? error.message : String(error),
+          })
+          await postEscalationReply(event, "Failed to record response.")
+          return
+        }
+
+        if (result.status === "unlinked") {
+          return
+        }
+        await postEscalationReply(event, escalationReplyText(result.status))
+      })
+
+      chat.onNewMention(handler)
+      chat.onDirectMessage(handler)
+
+      return request => chat.webhooks.slack(request)
+    },
+  })
+}

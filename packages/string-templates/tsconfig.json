@@ -1,0 +1,10 @@
+{
+  "extends": "../../tsconfig.build.json",
+  "compilerOptions": {
+    "lib": ["dom"],
+    "outDir": "dist",
+    "rootDir": "src/",
+    "types": ["node"]
+  },
+  "include": ["src/**/*"]
+}
